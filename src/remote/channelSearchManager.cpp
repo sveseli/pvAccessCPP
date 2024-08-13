@@ -80,6 +80,10 @@ ChannelSearchManager::ChannelSearchManager(Context::shared_pointer const & conte
     m_sequenceNumber(0),
     m_nsSearchCounter(0),
     m_sendBuffer(MAX_UDP_UNFRAGMENTED_SEND),
+    m_nsSendBuffer(MAX_UDP_UNFRAGMENTED_SEND),
+    m_nsChannelRequested(),
+    m_nsSendBufferMutex(),
+    m_nsSendBufferInUse(false),
     m_channels(),
     m_lastTimeSent(),
     m_channelMutex(),
@@ -161,6 +165,7 @@ void ChannelSearchManager::unregisterSearchInstance(SearchInstance::shared_point
     Lock guard(m_channelMutex);
     pvAccessID id = channel->getSearchInstanceID();
     m_channels.erase(id);
+    LOG(logLevelDebug, "Channel map size: %d", int(m_channels.size()));
 }
 
 void ChannelSearchManager::searchResponse(const ServerGUID & guid, pvAccessID cid, int32_t /*seqNo*/, int8_t minorRevision, osiSockAddr* serverAddress)
@@ -225,9 +230,15 @@ void ChannelSearchManager::newServerDetected()
     callback();
 }
 
-void ChannelSearchManager::send(epics::pvData::ByteBuffer* buffer, TransportSendControl* control)
+void ChannelSearchManager::prepareNsSendBuffer()
 {
-    control->startMessage(CMD_SEARCH, 4+1+3+16+2+1+4+2);
+    epics::pvData::ByteBuffer* buffer = &m_nsSendBuffer;
+    buffer->clear();
+    buffer->putByte(PVA_MAGIC);
+    buffer->putByte(PVA_CLIENT_PROTOCOL_REVISION);
+    buffer->putByte((EPICS_BYTE_ORDER == EPICS_ENDIAN_BIG) ? 0x80 : 0x00); // data + 7-bit endianess
+    buffer->putByte(CMD_SEARCH);
+    buffer->putInt(4+1+3+16+2+1);
     buffer->putInt(m_sequenceNumber);
     buffer->putByte((int8_t)QOS_REPLY_REQUIRED); // CAST_POSITION
     buffer->putByte((int8_t)0); // reserved
@@ -241,7 +252,8 @@ void ChannelSearchManager::send(epics::pvData::ByteBuffer* buffer, TransportSend
     encodeAsIPv6Address(buffer, &anyAddress);
     buffer->putShort((int16_t)ntohs(anyAddress.ia.sin_port));
     buffer->putByte((int8_t)1);
-    SerializeHelper::serializeString("tcp", buffer, control);
+    MockTransportSendControl control;
+    SerializeHelper::serializeString("tcp", buffer, &control);
     buffer->putShort((int16_t)0);  // initial channel count
 
     vector<SearchInstance::shared_pointer> toSend;
@@ -254,15 +266,30 @@ void ChannelSearchManager::send(epics::pvData::ByteBuffer* buffer, TransportSend
         {
             SearchInstance::shared_pointer inst(channelsIter->second.lock());
             if(!inst) continue;
+            if(m_nsChannelRequested.count(channelsIter->first) > 0)
+            {
+                LOG(logLevelDebug, "Search request for channel CID %d is in progress", int(channelsIter->first));
+                continue;
+            }
             toSend.push_back(inst);
+            m_nsChannelRequested[channelsIter->first] = true;
         }
     }
 
     vector<SearchInstance::shared_pointer>::iterator siter = toSend.begin();
     for (; siter != toSend.end(); siter++)
     {
-        generateSearchRequestMessage(*siter, buffer, control);
+        generateSearchRequestMessage(*siter, buffer, &control);
     }
+}
+
+void ChannelSearchManager::send(epics::pvData::ByteBuffer* buffer, TransportSendControl* control)
+{
+    LOG(logLevelDebug, "Sending name server search for %d channels", int(m_channels.size()));
+    buffer->put(m_nsSendBuffer.getBuffer(), 0, m_nsSendBuffer.getSize());
+    Lock nsGuard(m_nsSendBufferMutex);
+    m_nsSendBufferInUse = false;
+    m_nsChannelRequested.clear();
 }
 
 void ChannelSearchManager::initializeSendBuffer()
@@ -336,9 +363,26 @@ void ChannelSearchManager::flushSendBuffer()
     // Name server search
     if(m_nsTransport)
     {
-        m_nsSearchCounter++;
-        LOG(logLevelDebug, "Initiating name server search for %d channels, search attempt %d", int(m_channels.size()), m_nsSearchCounter);
-        m_nsTransport->enqueueSendRequest(shared_from_this());
+        bool canInitiateNsSearch = false;
+        {
+            Lock nsGuard(m_nsSendBufferMutex);
+            if(!m_nsSendBufferInUse)
+            {
+                canInitiateNsSearch = true;
+                m_nsSendBufferInUse = true;
+            }
+            else 
+            {
+                LOG(logLevelDebug, "Name server search is in progress, will not initiate another one");
+            }
+        }
+        if(canInitiateNsSearch)
+        {
+            LOG(logLevelDebug, "Initiating name server search for %d channels, search attempt %d", int(m_channels.size()), m_nsSearchCounter);
+            prepareNsSendBuffer();
+            m_nsSearchCounter++;
+            m_nsTransport->enqueueSendRequest(shared_from_this());
+        }
     }
     initializeSendBuffer();
 }

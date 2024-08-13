@@ -119,6 +119,7 @@ private:
 
     static bool generateSearchRequestMessage(SearchInstance::shared_pointer const & channel,
             epics::pvData::ByteBuffer* byteBuffer, TransportSendControl* control);
+    void prepareNsSendBuffer();
 
     void boost();
 
@@ -161,6 +162,27 @@ private:
      * Send byte buffer (frame)
      */
     epics::pvData::ByteBuffer m_sendBuffer;
+
+    /**
+     * Send byte buffer for name server search
+     */
+    epics::pvData::ByteBuffer m_nsSendBuffer;
+
+    /**
+     * Keeps track of channels for which query is being sent
+     */
+    typedef std::map<pvAccessID,bool> m_nsChannelRequested_t;
+    m_nsChannelRequested_t m_nsChannelRequested;
+
+    /**
+     * Name server search mutex
+     */
+    epics::pvData::Mutex m_nsSendBufferMutex;
+
+    /**
+     * Name server search in progress
+     */
+    bool m_nsSendBufferInUse;
 
     /**
      * Set of registered channels.
